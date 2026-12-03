@@ -427,7 +427,172 @@ function computeImflBeerTotal(groups) {
 }
 
 function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const $ = id => document.getElementById(id);
+const MODE = navigator.bluetooth ? 'web' : 'app';
+const IS_ANDROID = /android/i.test(navigator.userAgent);
+let btDevice = null;
+let btChar = null;
+
+const SVC_KEY = 'btprinter_svc_uuid';
+const CHR_KEY = 'btprinter_chr_uuid';
+const WIDTH_KEY = 'btprinter_width';
+
+(function restoreSettings(){
+  try {
+    const svc = localStorage.getItem(SVC_KEY);
+    const chr = localStorage.getItem(CHR_KEY);
+    const w = localStorage.getItem(WIDTH_KEY);
+    if (svc) $('svcUuid').value = svc;
+    if (chr) $('charUuid').value = chr;
+    if (w) $('paperWidth').value = w;
+  } catch(e) {}
+})();
+['svcUuid','charUuid','paperWidth'].forEach(id => {
+  $(id).addEventListener('change', () => {
+    try {
+      localStorage.setItem(SVC_KEY, $('svcUuid').value.trim());
+      localStorage.setItem(CHR_KEY, $('charUuid').value.trim());
+      localStorage.setItem(WIDTH_KEY, $('paperWidth').value);
+    } catch(e) {}
+  });
+});
+
+function setBt(on, text) {
+  $('btDot').classList.toggle('on', on);
+  $('btText').textContent = text;
+}
+function updatePrintAvailability() {
+  const ready = MODE === 'web' ? !!btChar : IS_ANDROID;
+  $('printBtn').disabled = !(ready && selectedRows.length);
+}
+function toUuid(s) {
+  s = s.trim().toLowerCase();
+  return /^[0-9a-f]{4}$/.test(s) ? parseInt(s, 16) : s;
+}
+
+// ── Initial state per platform ──
+if (MODE === 'app') {
+  if (IS_ANDROID) {
+    setBt(true, 'Android app mode — prints through the RawBT app');
+    $('connectBtn').textContent = 'How to set up';
+  } else {
+    setBt(false, 'Bluetooth not supported here — use Chrome on Android');
+    $('connectBtn').disabled = true;
+  }
+}
+
+// ── Connect ──
+$('connectBtn').onclick = async () => {
+  if (MODE === 'app') {
+    showToast('1) Install RawBT  2) Pair your printer in Android Bluetooth settings  3) Select it in RawBT  4) Come back and tap Print', 'info');
+    return;
+  }
+  try {
+    setBt(false, 'Connecting…');
+    btDevice = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [toUuid($('svcUuid').value)]
+    });
+    btDevice.addEventListener('gattserverdisconnected', () => {
+      btChar = null;
+      setBt(false, 'Disconnected');
+      updatePrintAvailability();
+    });
+    await openGatt();
+    showToast('Printer connected', 'success');
+  } catch (e) {
+    btChar = null;
+    setBt(false, 'Not connected');
+    showToast('Connect error: ' + e.message + ' (check UUIDs in Printer settings)', 'error');
+  }
+  updatePrintAvailability();
+};
+
+async function openGatt() {
+  const server = await btDevice.gatt.connect();
+  const service = await server.getPrimaryService(toUuid($('svcUuid').value));
+  btChar = await service.getCharacteristic(toUuid($('charUuid').value));
+  setBt(true, 'Connected: ' + (btDevice.name || 'printer'));
+}
+
+async function writeChunks(bytes) {
+  const CHUNK = 20;
+  const noResp = btChar.properties.writeWithoutResponse && btChar.writeValueWithoutResponse;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const part = bytes.slice(i, i + CHUNK);
+    if (noResp) await btChar.writeValueWithoutResponse(part);
+    else await btChar.writeValue(part);
+    await new Promise(r => setTimeout(r, 15));
+  }
+}
+
+// ── ESC/POS report builder ──
+const ascii = s => String(s ?? '').replace(/[^\x20-\x7E]/g, '?');
+
+function buildBytes() {
+  const W = parseInt($('paperWidth').value) || 48;
+  const bw = W - 16;                       // brand column width
+  const out = [];
+  const cmd = (...b) => b.forEach(x => out.push(x));
+  const text = s => { for (const ch of ascii(s)) out.push(ch.charCodeAt(0)); out.push(10); };
+  const bold = on => cmd(0x1B, 0x45, on ? 1 : 0);
+  const align = a => cmd(0x1B, 0x61, a);
+  const line = '-'.repeat(W);
+  const row = (sn, brand, ob, cb, sales) =>
+    (String(sn).padEnd(3) + ' ' + ascii(brand).slice(0, bw).padEnd(bw) + ' ' +
+     String(ob).padStart(4) + ' ' + String(cb).padStart(4) + ' ' + String(sales).padStart(5)).slice(0, W + 4);
+
+  cmd(0x1B, 0x40);                          // init
+  align(1); bold(true); text(selectedName); bold(false);
+  text(new Date().toLocaleString()); align(0);
+  text(line);
+
+  const groups = groupLikeCalculator(selectedRows);
+  groups.filter(g => g.rows.length).forEach(g => {
+    bold(true); text(g.title); bold(false);
+    text(row('SN', 'BRAND', 'OB', 'CB', 'SALE'));
+    let sn = 0;
+    g.rows.forEach(r => {
+      const name = g.title === 'Other' ? r.brand + ' ' + r.ml : r.brand;
+      text(row(++sn, name, r.ob, r.cb, r.sales));
+    });
+    text(line);
+  });
+
+  const t = computeImflBeerTotal(groups);
+  bold(true); text('TOTAL (IMFL & BEER)'); bold(false);
+  text('OB ' + t.ob + '   CB ' + t.cb + '   SALES ' + t.sales);
+  text('OB VALUE    ' + money(t.obValue));
+  text('CB VALUE    ' + money(t.cbValue));
+  text('SALES VALUE ' + money(t.salesValue));
+  cmd(10, 10, 10, 10);                      // feed
+  return Uint8Array.from(out);
+}
+
+// ── Print ──
+$('printBtn').onclick = async () => {
+  if (!selectedRows.length) { showToast('Select a report first', 'error'); return; }
+  const bytes = buildBytes();
+  $('printBtn').disabled = true;
+  try {
+    if (MODE === 'web') {
+      if (!btDevice.gatt.connected) await openGatt();
+      await writeChunks(bytes);
+      showToast('Sent to printer ✓', 'success');
+    } else {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192)
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      window.location.href = 'rawbt:base64,' + btoa(bin);   // opens the RawBT app
+    }
+  } catch (e) {
+    showToast('Print error: ' + e.message, 'error');
+  }
+  updatePrintAvailability();
+};
+</script>
+</body>
+</html>
 }
 
 // ════════════════════════════════════════════
